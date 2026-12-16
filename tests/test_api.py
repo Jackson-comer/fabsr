@@ -15,6 +15,12 @@ def test_import_is_light_and_cpu_safe():
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+def test_bonsai_import_is_light():
+    code = "import sys, fabsr.bonsai as b; bad = [m for m in ('torch', 'triton', 'transformers') if m in sys.modules]; print(b.__all__, bad); sys.exit(1 if bad else 0)"
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
 def test_rate_schedule():
     assert fabsr.rate_schedule(1, 1e-5) == 1e-5
     assert fabsr.rate_schedule(1, 1e-5, 1e-6, 0) == 1e-5            # no step count: constant

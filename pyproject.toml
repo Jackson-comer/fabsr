@@ -26,6 +26,7 @@ Repository = "https://github.com/Jackson-comer/fabsr"
 
 [project.optional-dependencies]
 test = ["pytest"]
+bonsai = ["fla-core>=0.6.1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
