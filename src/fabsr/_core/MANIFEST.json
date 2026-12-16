@@ -55,7 +55,7 @@
  },
  "bonsai2_gguf.py": {
   "source": "absorb/bonsai2_gguf.py",
-  "source_sha256": "d52d910398a5865d482aeafed36175153d38685a00474822eafe1be9a8a68d8c",
+  "source_sha256": "bd98bb88f657c967145029ee0697ddc5b930c282cd41ba29d7f2cf1d1e4bf06b",
   "rewritten_import_lines": 3,
   "scrubbed_path_defaults": 0
  },

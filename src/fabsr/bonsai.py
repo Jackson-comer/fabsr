@@ -6,6 +6,9 @@ adapt the last layers with Fabsr flips, and benchmark.
     python -m fabsr.bonsai adapt --gguf M.gguf --train train.npy --val val.npy --layers 4 --steps 150 --fast all
     python -m fabsr.bonsai bench --gguf M.gguf --data train.npy --mode train --layers 4 --fast all,int8
     python -m fabsr.bonsai adapt ... --stream --layers 1                                # 27B on an 8 GB GPU: codes stay in CPU RAM
+    python -m fabsr.bonsai adapt ... --layers all --save trained.gguf                   # full training, export a llama.cpp GGUF
+    python -m fabsr.bonsai info --gguf M.gguf                                           # parsed config as JSON (any size)
+    python -m fabsr.bonsai roundtrip --gguf M.gguf [--full]                             # decode + re-encode, byte-exact check
 
 --fast: 'all' = dequant, ce, hadamard, compile, fla (same results up to summation order); 'all,int8' also runs the forward
 matmuls on int8 tensor cores (moves numerics slightly). Default is the plain path. Token files are int .npy arrays made with
@@ -21,7 +24,7 @@ import sys
 
 from .api import _core
 
-__all__ = ["load", "set_fabsr", "main"]
+__all__ = ["load", "set_fabsr", "save", "main"]
 
 
 def load(path, *, stream=False, fast=""):
@@ -40,6 +43,12 @@ def set_fabsr(rate=1.5e-5, *, every=4, gamma=0.025, beta2v=0.01):
     """Reset the (process-global) Fabsr state with these settings and return the settings module; set
     `tune.CTL["step"]` (1-based) and `tune.CTL["rate"]` before each backward."""
     return _core("bonsai2_gguf").set_fabsr(rate, every=every, gamma=gamma, beta2v=beta2v)
+
+
+def save(model, path):
+    """Write a llama.cpp-loadable GGUF: a copy of the source file with every unfrozen packed matrix re-encoded as PTQ1_0
+    in place (same layout and metadata)."""
+    _core("bonsai2_gguf").export_gguf(model, path)
 
 
 def main(argv=None):

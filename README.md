@@ -53,7 +53,7 @@ Speeds are Falcon-E-1B, batch 4x448, activation checkpointing on, RTX 4060, meas
 
 ## Ternary-Bonsai 2 / 2.5
 
-`fabsr.bonsai` loads PrismML's Ternary-Bonsai GGUF files (`PTQ1_0`: 128 trits + one fp16 scale per block, Hadamard-folded Qwen3.5 hybrid with gated delta-rule and gated attention layers) straight into 2-bit packed layers, and adapts them with Fabsr flips on the last N layers.
+`fabsr.bonsai` loads PrismML's Ternary-Bonsai GGUF files (`PTQ1_0`: 128 trits + one fp16 scale per block, Hadamard-folded Qwen3.5 hybrid with gated delta-rule and gated attention layers) straight into 2-bit packed layers, trains the last N layers or all of them with Fabsr flips, and writes the result back out as a `PTQ1_0` GGUF that llama.cpp runs. The config comes from the GGUF metadata, so one loader covers Ternary-Bonsai 2 2B / 4B / 9B and 2.5 27B (tied or untied head, any Hadamard block size).
 
 ```bash
 pip install ".[bonsai]"                     # adds fla-core for the fast delta rule (optional)
@@ -62,7 +62,12 @@ python examples/bonsai_tokenize.py --gguf Ternary-Bonsai-2-4B-PTQ1_0.gguf --src 
 python -m fabsr.bonsai adapt --gguf Ternary-Bonsai-2-4B-PTQ1_0.gguf --train data/train.npy --val data/val.npy --layers 4 --steps 150 --fast all
 python -m fabsr.bonsai bench --gguf Ternary-Bonsai-2-4B-PTQ1_0.gguf --data data/train.npy --mode train --layers 4 --fast all,int8
 python -m fabsr.bonsai adapt --gguf Ternary-Bonsai-2.5-27B-PTQ1_0.gguf ... --layers 1 --stream --prefix-cache prefix.pt
+python -m fabsr.bonsai adapt --gguf Ternary-Bonsai-2.5-27B-PTQ1_0.gguf ... --layers all --rate-end 2e-6 --fast all --save trained.gguf
+python -m fabsr.bonsai info --gguf Ternary-Bonsai-2-9B-PTQ1_0.gguf          # parsed config as JSON
+python -m fabsr.bonsai roundtrip --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --full  # decode + re-encode every PTQ1_0 tensor, byte-exact check
 ```
+
+`--save` copies the source GGUF and re-encodes only the trained matrices in place (same tensor layout and metadata), so the file loads anywhere the original does. From Python: `bonsai.save(model, "trained.gguf")`. `--rate-end` decays the flip rate linearly to that value by the last step; use it for full training of the larger models (the 27B diverges after ~75 steps at a constant 1.5e-5).
 
 `check --ref` compares the logits with a file from llama.cpp's `llama-perplexity --kl-divergence-base` (needs a llama.cpp build with `PTQ1_0`). `--stream` keeps the codes in CPU RAM and moves one layer at a time to the GPU, which is how the 27B fits in 8 GB; `--prefix-cache` saves the frozen-layer states so a rerun skips that pass.
 
@@ -74,6 +79,8 @@ python -m fabsr.bonsai adapt --gguf Ternary-Bonsai-2.5-27B-PTQ1_0.gguf ... --lay
 | 2 4B | `--fast all` | 4.47e-4 | 98.7% | 7.674 / 7.664 |
 | 2 4B | `--fast all,int8` | 5.70e-4 | 98.6% | 7.676 / 7.664 |
 | 2.5 27B | plain, `--stream` | 8.2e-5 | 99.6% | 4.2003 / 4.2010 |
+| 2 2B | plain, fp32 | 1.39e-4 | 99.7% | 10.532 / 10.534 |
+| 2 9B | plain, fp32 | 1.17e-4 | 99.0% | 7.642 / 7.639 |
 
 **Adapt** (held-out code corpus split by file, 150 steps of 2x512 tokens, flip rate 1.5e-5; held-out cross-entropy before → after, falling at every eval):
 
@@ -83,6 +90,17 @@ python -m fabsr.bonsai adapt --gguf Ternary-Bonsai-2.5-27B-PTQ1_0.gguf ... --lay
 | 2 4B, `--fast all` | last 4 layers | 2.195 → 1.844 | 2.8 GB |
 | 2 4B, `--fast all,int8` | last 4 layers | 2.195 → 1.844 | 2.8 GB |
 | 2.5 27B, `--stream` | last layer | 1.651 → 1.454 | 4.1 GB |
+
+**Full training + export** (every layer, 100 steps of 2x512 tokens, `--fast all`, `--save`). "Reloaded" is the held-out CE of the exported GGUF loaded fresh from disk:
+
+| Model | GPU | Held-out CE | Reloaded | GPU peak | Train time |
+|---|---|---|---|---|---|
+| 2 2B | RTX 4060 8 GB | 2.498 → 1.884 | (llama.cpp: code PPL 9.56 → 5.59, KL vs here 1.17e-4) | 4.1 GB | ~0.93 s/step |
+| 2 4B | RTX PRO 6000 | 2.195 → 1.679 | 1.679 | 9.5 GB | 136 s |
+| 2 9B | RTX PRO 6000 | 2.229 → 1.614 | 1.614 | 17.8 GB | 61 s |
+| 2.5 27B, `--rate-end 2e-6` | RTX PRO 6000 | 1.651 → 1.342 (best 1.304 at step 75) | 1.342 | 59.4 GB | 206 s |
+
+Train time includes the held-out evals and the first-run compile. The encoder is byte-exact on every `PTQ1_0` tensor of the 2B, 4B and 27B (`roundtrip`).
 
 **Speed** (training tokens/s, batch 2x512, RTX 4060 8 GB):
 

@@ -113,6 +113,35 @@ def decode_ptq1(blocks):
     return t, d
 
 
+def _pack_trits(t, npow):
+    """int8 (nb, npow * c) n-major trits -> uint8 (nb, c), ggml quantize_row_tq1_0 rule: base-3 digits, first trit most
+    significant, a 4-trit group padded with one zero digit, then ceil(v * 256 / 243)."""
+    nb = t.shape[0]
+    d = (t.to(torch.int32) + 1).view(nb, npow, -1)
+    v = torch.zeros_like(d[:, 0])
+    for n in range(npow):
+        v = v * 3 + d[:, n]
+    if npow == 4:
+        v = v * 3
+    return ((v * 256 + 242) // 243).to(torch.uint8)
+
+
+def encode_ptq1(t, d):
+    """Inverse of decode_ptq1: trits int8 (nb, 128) + scales (nb,) -> uint8 (nb, 28) PTQ1_0 blocks."""
+    d16 = d.to(torch.float16).contiguous().view(torch.uint8).view(-1, 2)
+    return torch.cat([_pack_trits(t[:, :80], 5), _pack_trits(t[:, 80:120], 5), _pack_trits(t[:, 120:], 4), d16], 1)
+
+
+def raw_from_packed(codes, s, rows=4096):
+    """Fabsr 2-bit codes (n_out, n_in/4) + scales (n_out, n_in/128) -> PTQ1_0 bytes (ggml ne=[n_in, n_out])."""
+    n_out = codes.shape[0]
+    out = []
+    for r in range(0, n_out, rows):
+        t = PT.unpack(codes[r:r + rows].to(DEV), torch.float32).to(torch.int8)
+        out.append(encode_ptq1(t.view(-1, GROUP), s[r:r + rows].to(DEV).reshape(-1)).cpu())
+    return torch.cat(out).numpy().tobytes()
+
+
 def packed_from_raw(raw, n_in, n_out, dev, store, rows=4096):
     """PTQ1_0 bytes (ggml ne=[n_in, n_out]) -> Fabsr 2-bit codes (n_out, n_in/4) + scales (n_out, n_in/128) on `store`."""
     nbr = n_in // GROUP
@@ -519,6 +548,79 @@ def set_fabsr(rate, every=4, gamma=0.025, beta2v=0.01):
     return tune
 
 
+def export_gguf(model, dst, only_trained=True):
+    """Write a copy of the source GGUF with the current ternary codes (and scales) of every packed layer patched in.
+    Same tensor table, metadata and byte layout, so llama.cpp loads it like the original."""
+    import shutil
+    src = model.g
+    t0 = time.time()
+    shutil.copyfile(src.path, dst)
+    n = 0
+    with open(dst, "r+b") as f:
+        for L in model.layers:
+            for mod in L.packed():
+                if only_trained and mod.frozen:
+                    continue
+                codes = getattr(mod, "cpu_codes", None) if mod.codes is None else mod.codes
+                s = getattr(mod, "cpu_s", None) if mod.s is None else mod.s
+                if codes is None:
+                    continue
+                name = mod.name + ".weight"
+                raw = raw_from_packed(codes, s)
+                assert len(raw) == src.nbytes(name), (name, len(raw), src.nbytes(name))
+                f.seek(src.base + src.tensors[name][2])
+                f.write(raw)
+                n += 1
+    print(f"exported {n} trained matrices -> {dst} ({time.time() - t0:.0f}s)", flush=True)
+
+
+def info(args):
+    """What the parser finds in a GGUF: architecture, sizes, layer pattern, tensor types, folding, head."""
+    g = GGUF(args.gguf)
+    m, a = g.meta, g.meta.get("general.architecture")
+    types = {}
+    for _, (shape, ty, _) in g.tensors.items():
+        types[ty] = types.get(ty, 0) + int(np.prod(shape))
+    names = {PTQ1_0: "PTQ1_0", F32: "F32", F16: "F16"}
+    res = dict(file=os.path.basename(args.gguf), arch=a, name=m.get("general.name"),
+               tensor_types={names.get(k, f"type{k}"): v for k, v in sorted(types.items())})
+    if a == "qwen35":
+        cfg = Cfg(g)
+        res.update(layers=cfg.n_layer, d=cfg.d, ff=cfg.ff, heads=cfg.nh, kv_heads=cfg.nkv, head_dim=cfg.hd,
+                   full_attention_every=cfg.interval, gdn_heads_k=cfg.nk, gdn_heads_v=cfg.nv, gdn_dk=cfg.dk, gdn_dv=cfg.dv,
+                   vocab=g.tensors["token_embd.weight"][0][1], tied_head="output.weight" not in g.tensors,
+                   hadamard_block=m.get("prism.hadamard.block_size"),
+                   ternary_params=sum(int(np.prod(s)) for n, (s, t, _) in g.tensors.items() if t == PTQ1_0 and n.startswith("blk.")))
+    res["supported"] = a == "qwen35" and set(types) <= {PTQ1_0, F32, F16}
+    print(json.dumps(res, indent=1), flush=True)
+
+
+def roundtrip(args):
+    """decode -> encode every PTQ1_0 tensor of the file and compare bytes: proves the exporter writes what llama.cpp reads."""
+    g = GGUF(args.gguf)
+    bad, n, t0 = 0, 0, time.time()
+    for name, (shape, ty, _) in g.tensors.items():
+        if ty != PTQ1_0:
+            continue
+        raw = g.raw(name)
+        if name == "token_embd.weight" or not args.full:  # every byte through the block codec (fast path)
+            allb = torch.frombuffer(bytearray(raw), dtype=torch.uint8).view(-1, 28)
+            ok = True
+            for c0 in range(0, allb.shape[0], 1 << 20):
+                b = allb[c0:c0 + (1 << 20)].to(DEV)
+                t, d = decode_ptq1(b)
+                ok &= bool((encode_ptq1(t, d) == b).all())
+        else:  # through the training representation: 2-bit codes + fp32 scales and back
+            codes, s = packed_from_raw(raw, shape[0], shape[1], DEV, DEV)
+            ok = raw_from_packed(codes, s) == raw
+        bad += not ok
+        n += 1
+        if not ok:
+            print(f"MISMATCH {name}", flush=True)
+    print(f"roundtrip ({'via 2-bit codes' if args.full else 'block codec'}): {n - bad}/{n} PTQ1_0 tensors byte-identical "
+          f"({time.time() - t0:.0f}s)", flush=True)
+
+
 def enable_fast(model, spec):
     """Turn on bonsai_fast features ('all', 'all,int8', 'dequant,ce', ...); '' keeps the plain path. Returns the list enabled."""
     if not spec:
@@ -584,7 +686,8 @@ def adapt(args):
     model = Bonsai2(args.gguf, args.stream)
     fast = enable_fast(model, args.fast)
     cfg, dtype = model.cfg, torch.bfloat16
-    lo = cfg.n_layer - args.layers
+    lo = 0 if str(args.layers) == "all" else cfg.n_layer - int(args.layers)
+    assert 0 <= lo < cfg.n_layer, (args.layers, cfg.n_layer)
     rng = np.random.default_rng(0)
     val = windows(args.val, args.window, args.val_windows)
     train = windows(args.train, args.window, args.train_windows, rng)
@@ -664,7 +767,8 @@ def adapt(args):
         log = [dict(step=0, val=base)]
         t0, run = time.time(), 0.0
         for step in range(1, args.steps + 1):
-            tune.CTL["step"], tune.CTL["rate"] = step, rate
+            r = rate if args.rate_end is None else rate + (args.rate_end - rate) * (step - 1) / max(1, args.steps - 1)
+            tune.CTL["step"], tune.CTL["rate"] = step, r
             h, w = batch(step)
             loss = ce(h, w)
             loss.backward()
@@ -677,13 +781,15 @@ def adapt(args):
                       flush=True)
                 log.append(dict(step=step, train=run / args.eval_every, val=v, flips=flips, sec=time.time() - t0))
                 run = 0.0
-        res = dict(model=os.path.basename(args.gguf), fast=fast, layers=args.layers, rate=rate, gamma=args.gamma, beta2v=args.beta2v,
+        res = dict(model=os.path.basename(args.gguf), fast=fast, layers=args.layers, rate=rate, rate_end=args.rate_end, gamma=args.gamma, beta2v=args.beta2v,
                    every=args.every, steps=args.steps, window=args.window, micro=args.micro, val_before=base,
                    val_after=log[-1]["val"], val_best=min(r["val"] for r in log), log=log)
         print(f"held-out CE {base:.4f} -> {res['val_after']:.4f} (best {res['val_best']:.4f})", flush=True)
         if args.out:
             with open(args.out, "a", encoding="utf-8") as f:
                 f.write(json.dumps(res) + "\n")
+    if args.save:  # the last config's trained codes, written back into a PTQ1_0 GGUF that llama.cpp runs
+        export_gguf(model, args.save)
 
 
 def probe_direction(mods, codes0, ce, hw, PT):
@@ -782,11 +888,14 @@ def main():
     a.add_argument("--gguf", required=True)
     a.add_argument("--train", required=True)
     a.add_argument("--val", required=True)
-    a.add_argument("--layers", type=int, default=4)
+    a.add_argument("--layers", default="4", help="train the last N layers, or 'all' for every layer (embedding table stays frozen)")
+    a.add_argument("--save", default=None, help="write the trained model as a PTQ1_0 GGUF (same layout as the input)")
     a.add_argument("--steps", type=int, default=150)
     a.add_argument("--rate", default="1.5e-5", help="flip rate; a:b:c (or a,b,c) runs a sweep, each from the file's codes. "
                    "4B, last 4 layers, 1k-token batches, 150 steps: 1.5e-5 -> held-out CE 2.195 -> 1.845, 5e-6 -> 1.911, "
                    "both monotonic; 2e-4 wrecks it in 25 steps")
+    a.add_argument("--rate-end", type=float, default=None, help="decay the flip rate linearly to this by the last step "
+                   "(falcon_sft used 1.5e-5 -> 2e-6; the full 27B diverges after ~75 steps at a constant 1.5e-5)")
     a.add_argument("--gamma", type=float, default=0.025, help="momentum EMA rate (tuned Falcon-E value)")
     a.add_argument("--beta2v", type=float, default=0.01, help="second-moment EMA rate (tuned Falcon-E value; 0.999 is noisy here)")
     a.add_argument("--probe", action="store_true", help="first check the gradient direction with greedy flips on one batch")
@@ -802,8 +911,13 @@ def main():
     a.add_argument("--out", default=None)
     a.add_argument("--fast", default="", help=fast_help)
     sub.add_parser("selftest")
+    i = sub.add_parser("info", help="print what the parser finds in a GGUF and whether it is supported")
+    i.add_argument("--gguf", required=True)
+    r = sub.add_parser("roundtrip", help="decode + re-encode every PTQ1_0 tensor and compare bytes with the file")
+    r.add_argument("--gguf", required=True)
+    r.add_argument("--full", action="store_true", help="go through the 2-bit training codes (slower) instead of the block codec")
     args = ap.parse_args()
-    {"check": check, "adapt": adapt, "selftest": selftest}[args.cmd](args)
+    {"check": check, "adapt": adapt, "selftest": selftest, "info": info, "roundtrip": roundtrip}[args.cmd](args)
 
 
 if __name__ == "__main__":
